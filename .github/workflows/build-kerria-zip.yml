@@ -56,7 +56,17 @@ jobs:
 
       - name: Build (hanya 1.21.11 Fabric)
         working-directory: ${{ env.KERRIA_DIR }}
-        run: ./gradlew --no-daemon -Ptarget_versions=1.21.11 -Ptarget_loaders=fabric buildAndCollect
+        run: |
+          set -o pipefail
+          ./gradlew --no-daemon -Ptarget_versions=1.21.11 -Ptarget_loaders=fabric buildAndCollect 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: RINGKASAN ERROR (screenshot step ini)
+        if: failure()
+        run: |
+          echo "===== ERROR KOMPILASI ====="
+          grep -n -A2 -E "error:|\.java:[0-9]+: |What went wrong|Could not|FAILED" "$GITHUB_WORKSPACE/build.log" | head -60 || true
+          echo "===== IMPORT/PACKAGE ====="
+          grep -n -E "does not exist|cannot find symbol" -A1 "$GITHUB_WORKSPACE/build.log" | head -40 || true
 
       - name: Cadangan, build semua kalau jar 1.21.11 belum ada
         working-directory: ${{ env.KERRIA_DIR }}
