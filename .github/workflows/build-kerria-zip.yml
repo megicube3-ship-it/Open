@@ -1,0 +1,75 @@
+name: Build Kerria 1.21.11 (dari zip)
+
+# Repo cukup berisi 2 file saja, tanpa folder:
+#   1) Kerria-main-1.21.11-enabled.zip   (di root repo)
+#   2) file ini, disimpan sebagai .github/workflows/build-kerria.yml
+# Workflow membongkar zip, membuat semua folder sendiri, lalu membuild.
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Ambil file repo
+        uses: actions/checkout@v4
+
+      - name: Bongkar zip source (folder dibuat otomatis)
+        run: |
+          set -e
+          ZIP=$(ls *.zip | head -1)
+          echo "Memakai: $ZIP"
+          mkdir -p work
+          unzip -q "$ZIP" -d work
+          DIR=$(find work -maxdepth 3 -name settings.gradle.kts -printf '%h\n' | head -1)
+          echo "Folder project: $DIR"
+          chmod +x "$DIR/gradlew"
+          echo "KERRIA_DIR=$DIR" >> "$GITHUB_ENV"
+
+      - name: Pastikan target 1.21.11 aktif
+        working-directory: ${{ env.KERRIA_DIR }}
+        run: |
+          if grep -q 'listOf("1.21.11"' settings.gradle.kts; then
+            echo "1.21.11 sudah aktif"
+          else
+            sed -i 's|fabric (listOf("1.21.1", |fabric (listOf("1.21.11", "1.21.1", |' settings.gradle.kts
+          fi
+          grep -n 'fabric (listOf' settings.gradle.kts
+          ls versions | grep 1.21.11
+
+      - name: Setup Java 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-provider: basic
+
+      - name: Build (hanya 1.21.11 Fabric)
+        working-directory: ${{ env.KERRIA_DIR }}
+        run: ./gradlew --no-daemon -Ptarget_versions=1.21.11 -Ptarget_loaders=fabric buildAndCollect
+
+      - name: Cadangan, build semua kalau jar 1.21.11 belum ada
+        working-directory: ${{ env.KERRIA_DIR }}
+        run: |
+          if ! ls build/libs 2>/dev/null | grep -q '1\.21\.11'; then
+            echo "Jar 1.21.11 belum ada, build semua target"
+            ./gradlew --no-daemon buildAndCollect
+          fi
+          ls -la build/libs
+
+      - name: Upload hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kerria-1.21.11
+          path: ${{ env.KERRIA_DIR }}/build/libs/*.jar
+          if-no-files-found: error
