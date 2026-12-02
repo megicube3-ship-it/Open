@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "saturn",
+  "version": "${version}",
+  "name": "Saturn",
+  "description": "A performance mod designed to optimize Minecraft's memory usage. (Fabric port for 1.21.11, unofficial)",
+  "authors": ["AbdElAziz"],
+  "contact": {
+    "sources": "https://github.com/AbdElAziz333/Saturn"
+  },
+  "license": "LGPL-3.0-only",
+  "icon": "logo.png",
+  "environment": "*",
+  "mixins": ["saturn.mixins.json"],
+  "accessWidener": "saturn.accesswidener",
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=1.21.9",
+    "java": ">=21"
+  }
+}

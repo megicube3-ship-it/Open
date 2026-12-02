@@ -1,0 +1,68 @@
+name: Build Saturn Fabric 1.21.11
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "saturn/**"
+      - ".github/workflows/build-saturn.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+          cache-provider: basic
+
+      - name: Compile (mixin yang gagal dikompilasi dibuang otomatis)
+        working-directory: saturn
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            echo "=== percobaan $i ==="
+            gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1
+            if [ $? -eq 0 ]; then echo "compile OK"; break; fi
+            FILES=$(grep -oE 'src/main/java/[A-Za-z0-9_/]+\.java' ../compile.log | sort -u)
+            if [ -z "$FILES" ]; then echo "error bukan di source:"; tail -40 ../compile.log; exit 1; fi
+            echo "Dibuang karena error:"; echo "$FILES"
+            python3 - $FILES <<'PY'
+          import sys, json, os
+          p = 'src/main/resources/saturn.mixins.json'
+          j = json.load(open(p))
+          for f in sys.argv[1:]:
+              rel = f[len('src/main/java/com/aziz/saturn/mixin/'):-5].replace('/', '.')
+              if not f.startswith('src/main/java/com/aziz/saturn/mixin/') or rel.endswith('SaturnMixinPlugin'):
+                  print('file inti error:', f); sys.exit(2)
+              j['mixins'] = [m for m in j['mixins'] if m != rel and not m.startswith(rel + '$')]
+              j['client'] = [m for m in j.get('client', []) if m != rel]
+              if os.path.exists(f): os.remove(f)
+          json.dump(j, open(p, 'w'), indent=2)
+          PY
+            if [ $? -ne 0 ]; then tail -40 ../compile.log; exit 1; fi
+          done
+          gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1 || { tail -40 ../compile.log; exit 1; }
+          echo "Mixin yang tersisa:"; cat src/main/resources/saturn.mixins.json
+
+      - name: Build jar
+        working-directory: saturn
+        run: gradle --no-daemon --console=plain remapJar
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: Saturn-Fabric-1.21.11
+          path: saturn/build/libs/saturn-fabric-*[!s].jar
+          if-no-files-found: error

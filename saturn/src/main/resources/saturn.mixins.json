@@ -1,0 +1,38 @@
+{
+  "required": false,
+  "package": "com.aziz.saturn.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "minVersion": "0.8.2",
+  "plugin": "com.aziz.saturn.mixin.SaturnMixinPlugin",
+  "injectors": {
+    "defaultRequire": 0
+  },
+  "mixins": [
+    "allocations.empty_vector.PigMixin",
+    "allocations.empty_vector.StriderMixin",
+    "allocations.composter.ComposterBlockMixin$EmptyContainerMixin",
+    "allocations.composter.ComposterBlockMixin$InputContainerMixin",
+    "allocations.composter.ComposterBlockMixin$OutputContainerMixin",
+    "allocations.do_nothing.AllayAiMixin",
+    "allocations.do_nothing.CamelAiMixin",
+    "allocations.do_nothing.GoatAiMixin",
+    "allocations.do_nothing.HoglinAiMixin",
+    "allocations.do_nothing.PiglinAiMixin",
+    "allocations.do_nothing.PiglinBruteAiMixin",
+    "allocations.do_nothing.SnifferAiMixin",
+    "allocations.do_nothing.VillagerGoalPackagesMixin",
+    "allocations.do_nothing.WardenAiMixin",
+    "allocations.do_nothing.ZoglinMixin",
+    "allocations.fall_sounds.ArmorStandMixin",
+    "allocations.fall_sounds.LivingEntityMixin",
+    "allocations.fall_sounds.MonsterMixin",
+    "allocations.fall_sounds.PlayerMixin",
+    "allocations.item_cooldowns.PlayerMixin",
+    "gc_heap.unnecessary_object_creation.PointFreeMixin",
+    "allocations.shulker_look_control.ShulkerLookControlMixin",
+    "gc_heap.unnecessary_object_creation.TypeMixin"
+  ],
+  "client": [
+    "gc_heap.unnecessary_object_creation.ViewAreaMixin"
+  ]
+}
