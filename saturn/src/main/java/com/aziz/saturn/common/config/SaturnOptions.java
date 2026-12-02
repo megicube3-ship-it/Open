@@ -18,10 +18,6 @@ public class SaturnOptions {
 //                "allocations",
 //                true);
 //
-//        REDUCE_GC_HEAP = createOption("reduceGCHeap",
-//                "(default = true) Reduces garbage collection (GC) heap by avoid creating unnecessary objects.",
-//                "gc_heap",
-//                true);
 //
 //        FIX_MEMORY_LEAKS = createOption("fixMemoryLeaks",
 //                "(default = true) Fixes memory leaks which takes the memory continuously.",
@@ -38,10 +34,6 @@ public class SaturnOptions {
                 "allocations",
                 true);
 
-        createOption("reduceGCHeap",
-                "(default = true) Reduces garbage collection (GC) heap by avoid creating unnecessary objects.",
-                "gc_heap",
-                true);
 
         createOption("fixMemoryLeaks",
                 "(default = true) Fixes memory leaks which takes the memory continuously.",

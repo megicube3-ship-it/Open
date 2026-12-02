@@ -28,11 +28,6 @@
     "allocations.fall_sounds.MonsterMixin",
     "allocations.fall_sounds.PlayerMixin",
     "allocations.item_cooldowns.PlayerMixin",
-    "gc_heap.unnecessary_object_creation.PointFreeMixin",
-    "allocations.shulker_look_control.ShulkerLookControlMixin",
-    "gc_heap.unnecessary_object_creation.TypeMixin"
-  ],
-  "client": [
-    "gc_heap.unnecessary_object_creation.ViewAreaMixin"
+    "allocations.shulker_look_control.ShulkerLookControlMixin"
   ]
 }
