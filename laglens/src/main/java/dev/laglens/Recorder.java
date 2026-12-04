@@ -130,6 +130,9 @@ public final class Recorder {
     private static double gSy, gSyy;
     private static Map<String, Integer> blkCache;
     private static volatile String latestScene = "";
+    private static volatile long warmUntilNs;
+    private static long warmSecs;
+    private static final long WARM_NS = 30_000_000_000L;
     private static final PriorityQueue<SecRec> worstCpu = new PriorityQueue<>(Comparator.comparingDouble((SecRec s) -> s.avgMs));
     private static final Map<String, TProf> tprofs = new HashMap<>();
 
@@ -363,6 +366,7 @@ public final class Recorder {
         double speed = 0, vy = 0, turn = 0;
         String dimName = null;
         if (havePos) {
+            if (!havePrev || endPos[6] != prevEndPos[6]) warmUntilNs = end + WARM_NS;
             long chunkX = (long) Math.floor(endPos[0]) >> 4;
             long chunkZ = (long) Math.floor(endPos[2]) >> 4;
             key = (chunkX & 0xFFFFFL) | ((chunkZ & 0xFFFFFL) << 20) | (((long) endPos[6] & 0xFFFFFL) << 40);
@@ -376,7 +380,7 @@ public final class Recorder {
                 vy = (endPos[1] - prevEndPos[1]) / dt;
                 double dyaw = Math.abs(((endPos[3] - prevEndPos[3]) + 540.0) % 360.0 - 180.0);
                 turn = dyaw;
-                if (speed > 200) { speed = 0; vy = 0; } // teleport
+                if (speed > 200) { speed = 0; vy = 0; warmUntilNs = end + WARM_NS; } // teleport
             }
             int pf = (int) endPos[5];
             if ((pf & 1) != 0) flags |= 1;
@@ -732,7 +736,21 @@ public final class Recorder {
         }
         cen.putAll(blkCache);
         latestScene = sceneStr(cen, "mob:", 5) + " " + sceneStr(cen, "be:", 3);
+        boolean warm = System.nanoTime() < warmUntilNs;
+        if (warm) blkCache = null;
         if (loadSec || frames <= 3 || cpuMsFrame < 0 || cen.isEmpty()) return;
+        if (warm) {
+            synchronized (LOCK) {
+                warmSecs++;
+                SecRec r = new SecRec();
+                r.avgMs = cpuMsFrame;
+                r.text = String.format(Locale.ROOT, "[WARM-UP, tidak dihitung] t=%s cpuRender=%.1fms/frame fps=%.0f pos=(%.0f,%.0f,%.0f) dim=%s mob: %s",
+                    fmtT(tS * 1000), cpuMsFrame, fps, x, y, z, dim, sceneStr(cen, "mob:", 5));
+                worstCpu.add(r);
+                while (worstCpu.size() > 8) worstCpu.poll();
+            }
+            return;
+        }
         synchronized (LOCK) {
             gN++;
             gSy += cpuMsFrame;
@@ -740,7 +758,7 @@ public final class Recorder {
             for (Map.Entry<String, Integer> e : cen.entrySet()) {
                 if (!reg.containsKey(e.getKey())) {
                     if (reg.size() >= 600) continue;
-                    reg.put(e.getKey(), new double[] {gN - 1, 0, gSy - cpuMsFrame, 0, 0, gSyy - cpuMsFrame * cpuMsFrame});
+                    reg.put(e.getKey(), new double[] {gN - 1, 0, gSy - cpuMsFrame, 0, 0, gSyy - cpuMsFrame * cpuMsFrame, 0});
                 }
             }
             for (Map.Entry<String, double[]> e : reg.entrySet()) {
@@ -753,6 +771,7 @@ public final class Recorder {
                 a[3] += xv * xv;
                 a[4] += xv * cpuMsFrame;
                 a[5] += cpuMsFrame * cpuMsFrame;
+                if (xv > 0) a[6]++;
             }
             SecRec r = new SecRec();
             r.avgMs = cpuMsFrame;
@@ -1065,7 +1084,7 @@ public final class Recorder {
             } else {
                 double ym = gSy / gN;
                 double vy = gSyy / gN - ym * ym;
-                sb.append(String.format(Locale.ROOT, "Detik dianalisis: %d, CPU render rata-rata %.1f ms/frame (sd %.1f)\n", gN, ym, Math.sqrt(Math.max(0, vy))));
+                sb.append(String.format(Locale.ROOT, "Detik dianalisis: %d (warm-up 30 dtk setelah join/ganti dunia/teleport dikeluarkan: %d dtk), CPU render rata-rata %.1f ms/frame (sd %.1f)\n", gN, warmSecs, ym, Math.sqrt(Math.max(0, vy))));
                 for (String pre : new String[] {"mob:", "be:", "blk:"}) {
                     List<String[]> rows = new ArrayList<>();
                     List<Double> sc = new ArrayList<>();
@@ -1073,14 +1092,14 @@ public final class Recorder {
                         if (!e.getKey().startsWith(pre)) continue;
                         double[] a = e.getValue();
                         double n = a[0];
-                        if (n < 30) continue;
+                        if (n < 30 || a[6] < 15) continue;
                         double vx = a[3] / n - (a[1] / n) * (a[1] / n);
                         double vyy = a[5] / n - (a[2] / n) * (a[2] / n);
                         if (vx < 1e-6 || vyy < 1e-9) continue;
                         double cov = a[4] / n - (a[1] / n) * (a[2] / n);
                         double r = cov / Math.sqrt(vx * vyy);
                         double slope = cov / vx;
-                        if (r < 0.25 || slope <= 0) continue;
+                        if (r < 0.3 || slope <= 0) continue;
                         rows.add(new String[] {e.getKey().substring(pre.length()),
                             String.format(Locale.ROOT, "r=%.2f slope=%.3fms/objek rata2=%.1f (sd %.1f) => +%.2fms bila +1 sd", r, slope, a[1] / n, Math.sqrt(vx), slope * Math.sqrt(vx))});
                         sc.add(r);
@@ -1092,10 +1111,10 @@ public final class Recorder {
                     for (int i = 0; i < Math.min(pre.equals("blk:") ? 10 : 8, idx.length); i++) {
                         sb.append("  ").append(rows.get(idx[i])[0]).append("  ").append(rows.get(idx[i])[1]).append('\n');
                     }
-                    if (idx.length == 0) sb.append("  (tidak ada yang berkorelasi >= 0.25)\n");
+                    if (idx.length == 0) sb.append("  (tidak ada yang berkorelasi >= 0.3)\n");
                 }
             }
-            sb.append("\n--- Detik dengan CPU render tertinggi + isi sekitarnya ---\n");
+            sb.append("\n--- Detik dengan CPU render tertinggi + isi sekitarnya (baris WARM-UP = sedang loading chunk setelah join/teleport) ---\n");
             List<SecRec> wl = new ArrayList<>(worstCpu);
             wl.sort((a, b) -> Double.compare(b.avgMs, a.avgMs));
             for (SecRec r : wl) sb.append(r.text).append('\n');
