@@ -90,9 +90,13 @@ public final class Recorder {
     private static double totalMs;
     private static double maxMs;
     private static long spikeCount;
+    private static long loadFrames, loadSpikes;
+    private static double loadMs, loadMaxMs;
+    private static long playSecs, lockedSecs;
+    private static double lockedCpuSum;
 
     private static final String[] FLAG_NAMES = {
-        "sprint", "elytra", "riding", "water", "falling", "rising", "fastTurn", "chunkCross", "moving", "still"
+        "sprint", "elytra", "riding", "water", "falling", "rising", "fastTurn", "chunkCross", "moving", "still", "loading"
     };
     private static final long[] flagFrames = new long[FLAG_NAMES.length];
     private static final long[] flagSpikes = new long[FLAG_NAMES.length];
@@ -384,6 +388,9 @@ public final class Recorder {
             prevChunkKey = Long.MIN_VALUE;
         }
 
+        boolean loading = false;
+        try { loading = Ovl.active(); } catch (Throwable ignored) { }
+        if (loading) flags |= 1 << 10;
         boolean spike = durNs >= spikeNs;
 
         long gcCount = 0, gcMs = 0;
@@ -403,6 +410,12 @@ public final class Recorder {
         lastGcMs = gcMs;
 
         synchronized (LOCK) {
+          if (loading) {
+            loadFrames++;
+            loadMs += durMs;
+            if (spike) loadSpikes++;
+            if (durMs > loadMaxMs) loadMaxMs = durMs;
+          } else {
             totalFrames++;
             totalMs += durMs;
             if (durMs > maxMs) maxMs = durMs;
@@ -433,6 +446,7 @@ public final class Recorder {
                 }
             }
             if (spike) spikeCount++;
+          }
         }
 
         // detik berjalan
@@ -590,7 +604,7 @@ public final class Recorder {
             }
         }
 
-        synchronized (LOCK) {
+        if ((flags & (1 << 10)) == 0) synchronized (LOCK) {
             totalSamples += smp.size();
             merge(topFrameCount, tops);
             merge(modFrameCount, firstMod);
@@ -664,7 +678,17 @@ public final class Recorder {
             timelineOut.flush();
         } catch (IOException ignored) { }
 
-        if (frames > 3) {
+        boolean loadSec = (flags & (1 << 10)) != 0;
+        if (frames > 3 && !loadSec) {
+            synchronized (LOCK) {
+                playSecs++;
+                if (fps >= 25 && fps <= 35 && maxMsSec < 70) {
+                    lockedSecs++;
+                    if (cpuPct >= 0) { lockedCpuSum += cpuPct; }
+                }
+            }
+        }
+        if (frames > 3 && !loadSec) {
             SecRec r = new SecRec();
             r.avgMs = avg;
             r.text = String.format(Locale.ROOT, "t=%s fps=%.0f avg=%.1fms max=%.0fms%s state=%s gc=%dms %s busy=[%s]",
@@ -900,6 +924,13 @@ public final class Recorder {
             sb.append(String.format(Locale.ROOT, "Frame       : %d, rata-rata %.1f ms (%.0f FPS), p50=%.1f p95=%.1f p99=%.1f maks=%.0f ms\n",
                 totalFrames, totalFrames > 0 ? totalMs / totalFrames : 0, totalMs > 0 ? totalFrames * 1000.0 / totalMs : 0,
                 percentile(0.5), percentile(0.95), percentile(0.99), maxMs));
+            sb.append(String.format(Locale.ROOT, "Loading/reload (dikeluarkan dari statistik di bawah): %d frame, total %.1f detik, spike %d, terpanjang %.0f ms\n",
+                loadFrames, loadMs / 1000.0, loadSpikes, loadMaxMs));
+            if (playSecs > 0) {
+                sb.append(String.format(Locale.ROOT, "Detik gameplay terkunci ~30 FPS (kemungkinan telat VSync 60Hz): %d dari %d (%.0f%%)%s\n",
+                    lockedSecs, playSecs, lockedSecs * 100.0 / playSecs,
+                    lockedSecs > 0 ? String.format(Locale.ROOT, ", CPU render saat itu rata-rata %.0f%%", lockedCpuSum / lockedSecs) : ""));
+            }
             sb.append(String.format(Locale.ROOT, "Spike (>=%d ms): %d kali (%.2f%% frame)\n", spikeNs / 1_000_000L, spikeCount,
                 totalFrames > 0 ? spikeCount * 100.0 / totalFrames : 0));
             if (spikeCount > 0) {

@@ -1,0 +1,10 @@
+package dev.laglens;
+
+/** Stub: API Minecraft tidak cocok, fitur ini dimatikan. */
+final class Ovl {
+    private Ovl() { }
+
+    static boolean active() {
+        return false;
+    }
+}
