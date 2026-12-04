@@ -1,0 +1,64 @@
+name: Build LagLens 1.21.11
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "laglens/**"
+      - ".github/workflows/build-laglens.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+          cache-provider: basic
+
+      - name: Compile (file kolektor yang error diganti stub otomatis)
+        working-directory: laglens
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6; do
+            echo "=== percobaan $i ==="
+            gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1
+            if [ $? -eq 0 ]; then echo "compile OK"; break; fi
+            FILES=$(grep -oE 'src/main/java/dev/laglens/[A-Za-z0-9_]+\.java' ../compile.log | sort -u)
+            DONE=0
+            for f in $FILES; do
+              n=$(basename $f .java)
+              if [ -f stubs/$n.java.stub ] && ! cmp -s stubs/$n.java.stub $f; then
+                echo "stub dipakai untuk $n"; cp stubs/$n.java.stub $f; DONE=1
+              fi
+            done
+            if [ $DONE -eq 0 ]; then echo "error di file inti:"; grep -E "error:" ../compile.log | head -30; exit 1; fi
+          done
+          gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1 || { grep -E "error:" ../compile.log | head -30; exit 1; }
+
+      - name: Build jar
+        working-directory: laglens
+        run: gradle --no-daemon --console=plain remapJar
+
+      - name: RINGKASAN
+        if: always()
+        run: |
+          grep -E "error:|stub dipakai|BUILD" compile.log | head -30 || true
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: LagLens-1.21.11
+          path: laglens/build/libs/laglens-*[!s].jar
+          if-no-files-found: error

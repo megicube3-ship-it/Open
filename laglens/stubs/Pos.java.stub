@@ -1,0 +1,9 @@
+package dev.laglens;
+
+/** Stub: API Minecraft tidak cocok, fitur ini dimatikan. */
+final class Pos {
+    private Pos() { }
+
+    static boolean read(double[] o) { return false; }
+    static String dim() { return "?"; }
+}

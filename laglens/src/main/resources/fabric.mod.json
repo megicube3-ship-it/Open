@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "laglens",
+  "version": "${version}",
+  "name": "LagLens",
+  "description": "Merekam lag spike (waktu frame, stack thread render, posisi, gerakan, GC, CPU) ke folder laglens/ untuk dianalisis.",
+  "authors": ["stepenssx-lag-tools"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.laglens.LagLensMod"]
+  },
+  "mixins": ["laglens.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=1.21.9",
+    "java": ">=21"
+  }
+}

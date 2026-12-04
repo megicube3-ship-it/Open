@@ -1,0 +1,8 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "dev.laglens.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["MinecraftMixin"],
+  "injectors": { "defaultRequire": 0 }
+}

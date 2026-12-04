@@ -1,0 +1,914 @@
+package dev.laglens;
+
+import net.fabricmc.loader.api.FabricLoader;
+import net.fabricmc.loader.api.ModContainer;
+
+import java.io.BufferedWriter;
+import java.io.IOException;
+import java.lang.management.GarbageCollectorMXBean;
+import java.lang.management.ManagementFactory;
+import java.lang.management.ThreadInfo;
+import java.lang.management.ThreadMXBean;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/**
+ * Perekam lag. Dipanggil dari mixin di Minecraft.runTick (satu panggilan = satu frame).
+ * Thread watchdog mengambil stack thread render selama frame yang lama, sehingga
+ * kita tahu kode apa yang sedang berjalan saat lag terjadi.
+ */
+public final class Recorder {
+    private Recorder() { }
+
+    // ---- pengaturan (config/laglens.properties) ----
+    private static long spikeNs = 80_000_000L;       // frame >= ini dicatat sebagai spike
+    private static long sampleAfterNs = 25_000_000L; // mulai ambil stack setelah frame berjalan selama ini
+    private static long sampleEveryNs = 8_000_000L;
+    private static boolean enabled = true;
+    private static boolean threadCpu = true;
+
+    private static final int MAX_SAMPLES = 300;
+    private static final int KEEP_SPIKES = 60;
+    private static final int KEEP_SECONDS = 25;
+
+    // ---- keadaan frame (render thread menulis, watchdog membaca) ----
+    private static volatile long frameStartNs;
+    private static volatile long frameSeq;
+    private static volatile Thread renderThread;
+    private static final ConcurrentLinkedQueue<Sample> samples = new ConcurrentLinkedQueue<>();
+
+    private record Sample(long seq, StackTraceElement[] st) { }
+
+    private static long seq;
+    private static long sessionStartNs;
+    private static long lastEndNs;
+    private static long lastSecNs;
+    private static boolean started;
+
+    // posisi
+    private static final double[] startPos = new double[7];
+    private static final double[] endPos = new double[7];
+    private static final double[] prevEndPos = new double[7];
+    private static boolean havePrev;
+    private static boolean haveStart;
+    private static long prevChunkKey = Long.MIN_VALUE;
+
+    // MXBean
+    private static ThreadMXBean threads;
+    private static List<GarbageCollectorMXBean> gcs = new ArrayList<>();
+    private static long startCpu;
+    private static long lastGcCount;
+    private static long lastGcMs;
+    private static Map<Long, Long> lastThreadCpu = new HashMap<>();
+
+    // ---- agregat (dikunci oleh LOCK) ----
+    private static final Object LOCK = new Object();
+    private static final int HIST_N = 1001; // bucket 0.5 ms
+    private static final int[] hist = new int[HIST_N];
+    private static long totalFrames;
+    private static double totalMs;
+    private static double maxMs;
+    private static long spikeCount;
+
+    private static final String[] FLAG_NAMES = {
+        "sprint", "elytra", "riding", "water", "falling", "rising", "fastTurn", "chunkCross", "moving", "still"
+    };
+    private static final long[] flagFrames = new long[FLAG_NAMES.length];
+    private static final long[] flagSpikes = new long[FLAG_NAMES.length];
+    private static final double[] flagMs = new double[FLAG_NAMES.length];
+
+    private static final class Region {
+        long frames; double sumMs; double maxMs; long spikes; double x, z; String dim = "?";
+    }
+
+    private static final Map<Long, Region> regions = new HashMap<>();
+    private static final PriorityQueue<SpikeRec> worstSpikes = new PriorityQueue<>(Comparator.comparingDouble(s -> s.durMs));
+    private static final PriorityQueue<SecRec> worstSecs = new PriorityQueue<>(Comparator.comparingDouble((SecRec s) -> s.avgMs));
+    private static final Map<String, Integer> topFrameCount = new HashMap<>();
+    private static final Map<String, Integer> modFrameCount = new HashMap<>();
+    private static final Map<String, Integer> modInclusive = new HashMap<>();
+    private static final Map<String, Integer> hintCount = new HashMap<>();
+    private static final Map<String, Integer> phaseCount = new HashMap<>();
+    private static int totalSamples;
+    private static double gcSpikeMs;
+    private static long gcSpikeCount;
+    private static long spikesWithGc;
+    private static double cpuRatioSumSpike;
+    private static long cpuRatioN;
+
+    // 1 detik
+    private static long secFrames;
+    private static double secSumMs, secMaxMs, secCpuNs, secWallNs;
+
+    // ---- output ----
+    private static Path dir;
+    private static Path sessionDir;
+    private static BufferedWriter spikesOut;
+    private static BufferedWriter timelineOut;
+    private static ExecutorService io;
+    private static ScheduledExecutorService sched;
+    private static String header = "";
+    private static long wallStartMs;
+
+    private static final Pattern HINT_A = Pattern.compile("^(?:handler|redirect|wrap[A-Za-z]*|modify[A-Za-z]*|constant|localvar)\\$[a-z]{2,4}\\d+\\$([A-Za-z0-9_]+)\\$.*");
+    private static final Pattern HINT_B = Pattern.compile("^([a-z][a-z0-9_]{2,})\\$.*");
+    private static final Set<String> HINT_IGNORE = Set.of("lambda", "access", "handler", "redirect", "modify", "wrap", "constant", "static", "synthetic");
+
+    // =====================================================================
+    // inisialisasi
+    // =====================================================================
+    public static void init() {
+        if (started) return;
+        started = true;
+        loadConfig();
+        if (!enabled) return;
+        try {
+            threads = ManagementFactory.getThreadMXBean();
+            if (threadCpu && threads.isCurrentThreadCpuTimeSupported()) {
+                try { threads.setThreadCpuTimeEnabled(true); } catch (Throwable ignored) { }
+            } else {
+                threads = null;
+            }
+        } catch (Throwable t) {
+            threads = null;
+        }
+        try {
+            gcs = new ArrayList<>(ManagementFactory.getGarbageCollectorMXBeans());
+        } catch (Throwable t) {
+            gcs = new ArrayList<>();
+        }
+
+        wallStartMs = System.currentTimeMillis();
+        sessionStartNs = System.nanoTime();
+        lastSecNs = sessionStartNs;
+        try {
+            dir = FabricLoader.getInstance().getGameDir().resolve("laglens");
+            Files.createDirectories(dir);
+            String stamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd-HHmmss"));
+            sessionDir = dir.resolve("session-" + stamp);
+            Files.createDirectories(sessionDir);
+            spikesOut = Files.newBufferedWriter(sessionDir.resolve("spikes.jsonl"), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            timelineOut = Files.newBufferedWriter(sessionDir.resolve("timeline.csv"), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            timelineOut.write("t_s,fps,avg_ms,max_ms,heap_mb,gc_count,gc_ms,main_cpu_pct,x,y,z,dim,flags,extra,busy_threads\n");
+            timelineOut.flush();
+        } catch (IOException e) {
+            System.err.println("[LagLens] cannot create output: " + e);
+            enabled = false;
+            return;
+        }
+
+        io = Executors.newSingleThreadExecutor(r -> daemon(r, "LagLens-IO"));
+        sched = Executors.newSingleThreadScheduledExecutor(r -> daemon(r, "LagLens-Summary"));
+        sched.scheduleWithFixedDelay(() -> safeWriteSummary(false), 10, 10, TimeUnit.SECONDS);
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> safeWriteSummary(true), "LagLens-Shutdown"));
+
+        Thread wd = daemon(Recorder::watchdog, "LagLens-Watchdog");
+        wd.start();
+
+        io.submit(() -> header = buildHeader());
+        System.out.println("[LagLens] aktif. Output: " + sessionDir
+            + " | spike>=" + (spikeNs / 1_000_000L) + "ms");
+    }
+
+    private static Thread daemon(Runnable r, String name) {
+        Thread t = new Thread(r, name);
+        t.setDaemon(true);
+        return t;
+    }
+
+    private static void loadConfig() {
+        try {
+            Path cfg = FabricLoader.getInstance().getConfigDir().resolve("laglens.properties");
+            java.util.Properties p = new java.util.Properties();
+            if (Files.exists(cfg)) {
+                try (var r = Files.newBufferedReader(cfg)) { p.load(r); }
+            }
+            enabled = Boolean.parseBoolean(p.getProperty("enabled", "true"));
+            spikeNs = Long.parseLong(p.getProperty("spikeMs", "80").trim()) * 1_000_000L;
+            sampleAfterNs = Long.parseLong(p.getProperty("sampleAfterMs", "25").trim()) * 1_000_000L;
+            sampleEveryNs = Long.parseLong(p.getProperty("sampleEveryMs", "8").trim()) * 1_000_000L;
+            threadCpu = Boolean.parseBoolean(p.getProperty("threadCpu", "true"));
+            p.setProperty("enabled", Boolean.toString(enabled));
+            p.setProperty("spikeMs", Long.toString(spikeNs / 1_000_000L));
+            p.setProperty("sampleAfterMs", Long.toString(sampleAfterNs / 1_000_000L));
+            p.setProperty("sampleEveryMs", Long.toString(sampleEveryNs / 1_000_000L));
+            p.setProperty("threadCpu", Boolean.toString(threadCpu));
+            try (var w = Files.newBufferedWriter(cfg)) { p.store(w, "LagLens"); }
+        } catch (Throwable ignored) { }
+    }
+
+    // =====================================================================
+    // watchdog: ambil stack thread render selama frame lambat
+    // =====================================================================
+    private static void watchdog() {
+        long lastSample = 0;
+        long lastSeq = -1;
+        int count = 0;
+        while (true) {
+            try {
+                Thread.sleep(4);
+            } catch (InterruptedException e) {
+                return;
+            }
+            long fs = frameStartNs;
+            Thread rt = renderThread;
+            if (fs == 0 || rt == null) continue;
+            long cur = frameSeq;
+            if (cur != lastSeq) {
+                lastSeq = cur;
+                count = 0;
+                lastSample = 0;
+            }
+            long now = System.nanoTime();
+            if (now - fs < sampleAfterNs || count >= MAX_SAMPLES) continue;
+            if (now - lastSample < sampleEveryNs) continue;
+            try {
+                StackTraceElement[] st = rt.getStackTrace();
+                if (st.length > 0 && frameStartNs == fs) {
+                    samples.add(new Sample(cur, st));
+                    count++;
+                    lastSample = now;
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    // =====================================================================
+    // hook frame
+    // =====================================================================
+    public static void frameStart() {
+        if (!enabled) return;
+        long now = System.nanoTime();
+        if (renderThread == null) renderThread = Thread.currentThread();
+        seq++;
+        frameSeq = seq;
+        startCpu = threads != null ? safeCpu() : 0L;
+        haveStart = Pos.read(startPos);
+        frameStartNs = now;
+    }
+
+    public static void frameEnd() {
+        if (!enabled) return;
+        long fs = frameStartNs;
+        if (fs == 0) return;
+        long end = System.nanoTime();
+        frameStartNs = 0;
+        long durNs = end - fs;
+        double durMs = durNs / 1_000_000.0;
+
+        long cpuNs = threads != null ? Math.max(0, safeCpu() - startCpu) : -1;
+
+        boolean havePos = Pos.read(endPos);
+        int flags = 0;
+        boolean cross = false;
+        long key = Long.MIN_VALUE;
+        double speed = 0, vy = 0, turn = 0;
+        String dimName = null;
+        if (havePos) {
+            long chunkX = (long) Math.floor(endPos[0]) >> 4;
+            long chunkZ = (long) Math.floor(endPos[2]) >> 4;
+            key = (chunkX & 0xFFFFFL) | ((chunkZ & 0xFFFFFL) << 20) | (((long) endPos[6] & 0xFFFFFL) << 40);
+            cross = prevChunkKey != Long.MIN_VALUE && key != prevChunkKey;
+            prevChunkKey = key;
+            if (havePrev && lastEndNs != 0 && endPos[6] == prevEndPos[6]) {
+                double dt = Math.max(0.001, (end - lastEndNs) / 1_000_000_000.0);
+                double dx = endPos[0] - prevEndPos[0];
+                double dz = endPos[2] - prevEndPos[2];
+                speed = Math.sqrt(dx * dx + dz * dz) / dt;
+                vy = (endPos[1] - prevEndPos[1]) / dt;
+                double dyaw = Math.abs(((endPos[3] - prevEndPos[3]) + 540.0) % 360.0 - 180.0);
+                turn = dyaw;
+                if (speed > 200) { speed = 0; vy = 0; } // teleport
+            }
+            int pf = (int) endPos[5];
+            if ((pf & 1) != 0) flags |= 1;
+            if ((pf & 2) != 0) flags |= 1 << 1;
+            if ((pf & 4) != 0) flags |= 1 << 2;
+            if ((pf & 8) != 0) flags |= 1 << 3;
+            if (vy < -6) flags |= 1 << 4;
+            if (vy > 4) flags |= 1 << 5;
+            if (turn > 30) flags |= 1 << 6;
+            if (cross) flags |= 1 << 7;
+            if (speed > 0.5) flags |= 1 << 8;
+            if (speed < 0.3) flags |= 1 << 9;
+            System.arraycopy(endPos, 0, prevEndPos, 0, 7);
+            havePrev = true;
+        } else {
+            havePrev = false;
+            prevChunkKey = Long.MIN_VALUE;
+        }
+
+        boolean spike = durNs >= spikeNs;
+
+        long gcCount = 0, gcMs = 0;
+        if (!gcs.isEmpty()) {
+            try {
+                for (GarbageCollectorMXBean g : gcs) {
+                    long c = g.getCollectionCount();
+                    long t = g.getCollectionTime();
+                    if (c > 0) gcCount += c;
+                    if (t > 0) gcMs += t;
+                }
+            } catch (Throwable ignored) { }
+        }
+        long dGcCount = gcCount - lastGcCount;
+        long dGcMs = gcMs - lastGcMs;
+        lastGcCount = gcCount;
+        lastGcMs = gcMs;
+
+        synchronized (LOCK) {
+            totalFrames++;
+            totalMs += durMs;
+            if (durMs > maxMs) maxMs = durMs;
+            int b = (int) Math.min(HIST_N - 1, Math.round(durMs * 2));
+            hist[b]++;
+            for (int i = 0; i < FLAG_NAMES.length; i++) {
+                if ((flags & (1 << i)) != 0) {
+                    flagFrames[i]++;
+                    flagMs[i] += durMs;
+                    if (spike) flagSpikes[i]++;
+                }
+            }
+            if (havePos && key != Long.MIN_VALUE) {
+                Region r = regions.get(key);
+                if (r == null) {
+                    r = new Region();
+                    r.x = Math.floor(endPos[0] / 16) * 16;
+                    r.z = Math.floor(endPos[2] / 16) * 16;
+                    regions.put(key, r);
+                }
+                r.frames++;
+                r.sumMs += durMs;
+                if (durMs > r.maxMs) r.maxMs = durMs;
+                if (spike) r.spikes++;
+                if (r.dim.equals("?")) {
+                    dimName = Pos.dim();
+                    r.dim = dimName;
+                }
+            }
+            if (spike) spikeCount++;
+        }
+
+        // detik berjalan
+        secFrames++;
+        secSumMs += durMs;
+        if (durMs > secMaxMs) secMaxMs = durMs;
+        if (cpuNs >= 0) {
+            secCpuNs += cpuNs;
+            secWallNs += durNs;
+        }
+
+        if (spike) {
+            List<Sample> mine = new ArrayList<>();
+            Sample s;
+            while ((s = samples.poll()) != null) {
+                if (s.seq == seq) mine.add(s);
+            }
+            final double fx = endPos[0], fy = endPos[1], fz = endPos[2];
+            final double sx = startPos[0], sz = startPos[2];
+            final boolean hp = havePos, hs = haveStart;
+            final int ff = flags;
+            final boolean fcross = cross;
+            final double fspeed = speed, fvy = vy, fturn = turn;
+            final double cpuRatio = cpuNs >= 0 && durNs > 0 ? (double) cpuNs / durNs : -1;
+            final long tMs = (end - sessionStartNs) / 1_000_000L;
+            final double yaw = endPos[3], pitch = endPos[4];
+            final long gc1 = dGcCount, gc2 = dGcMs;
+            final long hmem = usedHeapMb();
+            io.submit(() -> {
+                try {
+                    handleSpike(tMs, durMs, hp, hs, sx, sz, fx, fy, fz, yaw, pitch, ff, fcross, fspeed, fvy, fturn, cpuRatio, gc1, gc2, hmem, mine);
+                } catch (Throwable t) {
+                    System.err.println("[LagLens] spike handler: " + t);
+                }
+            });
+        } else {
+            samples.clear();
+        }
+
+        if (end - lastSecNs >= 1_000_000_000L) {
+            final long tS = (end - sessionStartNs) / 1_000_000_000L;
+            final long frames = secFrames;
+            final double sum = secSumMs, mx = secMaxMs;
+            final double cpuPct = secWallNs > 0 ? secCpuNs * 100.0 / secWallNs : -1;
+            final double px = endPos[0], py = endPos[1], pz = endPos[2];
+            final int ff = flags;
+            final long gcc = gcCount, gct = gcMs;
+            final boolean hp = havePos;
+            final long elapsedNs = end - lastSecNs;
+            io.submit(() -> {
+                try {
+                    handleSecond(tS, frames, sum, mx, cpuPct, hp, px, py, pz, ff, gcc, gct, elapsedNs);
+                } catch (Throwable t) {
+                    System.err.println("[LagLens] second handler: " + t);
+                }
+            });
+            secFrames = 0;
+            secSumMs = 0;
+            secMaxMs = 0;
+            secCpuNs = 0;
+            secWallNs = 0;
+            lastSecNs = end;
+        }
+        lastEndNs = end;
+    }
+
+    private static long safeCpu() {
+        try {
+            return threads.getCurrentThreadCpuTime();
+        } catch (Throwable t) {
+            return 0L;
+        }
+    }
+
+    private static long usedHeapMb() {
+        Runtime rt = Runtime.getRuntime();
+        return (rt.totalMemory() - rt.freeMemory()) / (1024 * 1024);
+    }
+
+    // =====================================================================
+    // spike (di thread IO)
+    // =====================================================================
+    private static final class SpikeRec {
+        double durMs;
+        String text;
+    }
+
+    private static final class SecRec {
+        double avgMs;
+        String text;
+    }
+
+    private static void handleSpike(long tMs, double durMs, boolean hasPos, boolean hasStart,
+                                    double sx, double sz, double x, double y, double z,
+                                    double yaw, double pitch, int flags, boolean cross,
+                                    double speed, double vy, double turn, double cpuRatio,
+                                    long gcCount, long gcMs, long heapMb, List<Sample> smp) {
+        Map<String, Integer> tops = new HashMap<>();
+        Map<String, Integer> firstMod = new HashMap<>();
+        Map<String, Integer> incl = new HashMap<>();
+        Map<String, Integer> hints = new HashMap<>();
+        Map<String, Integer> phases = new HashMap<>();
+        for (Sample s : smp) {
+            StackTraceElement[] st = s.st;
+            String top = frameStr(st[0]);
+            tops.merge(top, 1, Integer::sum);
+            phases.merge(phase(st), 1, Integer::sum);
+            Set<String> seen = new HashSet<>();
+            String first = null;
+            for (StackTraceElement e : st) {
+                String mod = modOf(e.getClassName());
+                String hint = hintOf(e.getMethodName());
+                if (hint != null) {
+                    seen.add("mixin:" + hint);
+                    hints.merge(hint + " @ " + shortClass(e.getClassName()), 1, Integer::sum);
+                }
+                if (!mod.equals("jvm") && !mod.equals("lwjgl") && !mod.equals("minecraft")) {
+                    seen.add(mod);
+                    if (first == null) first = mod + " :: " + frameStr(e);
+                }
+            }
+            for (String m : seen) incl.merge(m, 1, Integer::sum);
+            firstMod.merge(first == null ? "(tidak ada mod, kode vanilla/JVM)" : first, 1, Integer::sum);
+        }
+        String phaseTxt = topN(phases, 3);
+        String domPhase = phases.isEmpty() ? "?" : phases.entrySet().stream().max(Map.Entry.comparingByValue()).get().getKey();
+
+        StringBuilder sb = new StringBuilder();
+        sb.append(String.format(Locale.ROOT, "#%s t=%s dur=%.0fms fase=%s", "", fmtT(tMs), durMs, domPhase));
+        if (hasPos) {
+            sb.append(String.format(Locale.ROOT, " pos=(%.1f,%.1f,%.1f) dim=%s yaw=%.0f pitch=%.0f", x, y, z, Pos.dim(), yaw, pitch));
+            sb.append(String.format(Locale.ROOT, " speed=%.1fb/s vy=%.1f turn=%.0f°/frame", speed, vy, turn));
+            sb.append(" state=").append(flagStr(flags));
+            if (hasStart) sb.append(String.format(Locale.ROOT, " dari=(%.1f,%.1f)", sx, sz));
+        }
+        sb.append(String.format(Locale.ROOT, " heap=%dMB gc=%d/%dms", heapMb, gcCount, gcMs));
+        if (cpuRatio >= 0) sb.append(String.format(Locale.ROOT, " cpuThreadRender=%.0f%%", cpuRatio * 100));
+        sb.append(" sampel=").append(smp.size());
+        sb.append(' ').append(extra());
+        sb.append("\n");
+        if (!tops.isEmpty()) {
+            sb.append("    frame teratas : ").append(topN(tops, 4)).append("\n");
+            sb.append("    mod pertama   : ").append(topN(firstMod, 3)).append("\n");
+            sb.append("    mod di stack  : ").append(topN(incl, 8)).append("\n");
+            if (!hints.isEmpty()) sb.append("    mixin handler : ").append(topN(hints, 5)).append("\n");
+            sb.append("    fase          : ").append(phaseTxt).append("\n");
+            StackTraceElement[] deepest = null;
+            int best = -1;
+            for (Sample s : smp) if (s.st.length > best) { best = s.st.length; deepest = s.st; }
+            if (deepest != null) {
+                sb.append("    stack contoh  :\n");
+                for (int i = 0; i < Math.min(18, deepest.length); i++) {
+                    sb.append("        ").append(deepest[i]).append("\n");
+                }
+            }
+        }
+
+        synchronized (LOCK) {
+            totalSamples += smp.size();
+            merge(topFrameCount, tops);
+            merge(modFrameCount, firstMod);
+            merge(modInclusive, incl);
+            merge(hintCount, hints);
+            merge(phaseCount, phases);
+            if (gcMs > 0) {
+                spikesWithGc++;
+                gcSpikeMs += gcMs;
+                gcSpikeCount += gcCount;
+            }
+            if (cpuRatio >= 0) {
+                cpuRatioSumSpike += cpuRatio;
+                cpuRatioN++;
+            }
+            SpikeRec rec = new SpikeRec();
+            rec.durMs = durMs;
+            rec.text = sb.toString();
+            worstSpikes.add(rec);
+            while (worstSpikes.size() > KEEP_SPIKES) worstSpikes.poll();
+        }
+
+        try {
+            StringBuilder j = new StringBuilder();
+            j.append("{\"t\":\"").append(fmtT(tMs)).append("\",\"ms\":").append(Math.round(durMs));
+            if (hasPos) {
+                j.append(String.format(Locale.ROOT, ",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"dim\":\"%s\"", x, y, z, Pos.dim()));
+                j.append(",\"state\":\"").append(flagStr(flags)).append("\"");
+                j.append(String.format(Locale.ROOT, ",\"speed\":%.1f,\"vy\":%.1f,\"turn\":%.0f", speed, vy, turn));
+            }
+            j.append(",\"gcMs\":").append(gcMs).append(",\"heapMb\":").append(heapMb);
+            j.append(",\"phase\":\"").append(jesc(domPhase)).append("\"");
+            j.append(",\"top\":\"").append(jesc(topN(tops, 3))).append("\"");
+            j.append(",\"mods\":\"").append(jesc(topN(incl, 6))).append("\"}\n");
+            spikesOut.write(j.toString());
+            spikesOut.flush();
+        } catch (IOException ignored) { }
+
+        long now = System.currentTimeMillis();
+        if (now - lastLogMs > 1000) {
+            lastLogMs = now;
+            System.out.println(String.format(Locale.ROOT, "[LagLens] spike %.0fms fase=%s pos=(%.0f,%.0f,%.0f) gc=%dms top=%s",
+                durMs, domPhase, x, y, z, gcMs, tops.isEmpty() ? "-" : topN(tops, 1)));
+        }
+    }
+
+    private static long lastLogMs;
+
+    // =====================================================================
+    // timeline per detik (di thread IO)
+    // =====================================================================
+    private static void handleSecond(long tS, long frames, double sumMs, double maxMsSec, double cpuPct,
+                                     boolean hasPos, double x, double y, double z, int flags,
+                                     long gcCount, long gcMs, long elapsedNs) {
+        double secs = Math.max(0.001, elapsedNs / 1_000_000_000.0);
+        double fps = frames / secs;
+        double avg = frames > 0 ? sumMs / frames : 0;
+        String busy = busyThreads();
+        String ex = extra();
+        String dim = hasPos ? Pos.dim() : "";
+        StringBuilder sb = new StringBuilder();
+        sb.append(tS).append(',')
+            .append(String.format(Locale.ROOT, "%.1f,%.1f,%.0f,", fps, avg, maxMsSec))
+            .append(usedHeapMb()).append(',').append(gcCount).append(',').append(gcMs).append(',')
+            .append(cpuPct < 0 ? "" : String.format(Locale.ROOT, "%.0f", cpuPct)).append(',');
+        if (hasPos) sb.append(String.format(Locale.ROOT, "%.1f,%.1f,%.1f,", x, y, z));
+        else sb.append(",,,");
+        sb.append(dim).append(',').append(flagStr(flags)).append(',').append(csv(ex)).append(',').append(csv(busy)).append('\n');
+        try {
+            timelineOut.write(sb.toString());
+            timelineOut.flush();
+        } catch (IOException ignored) { }
+
+        if (frames > 3) {
+            SecRec r = new SecRec();
+            r.avgMs = avg;
+            r.text = String.format(Locale.ROOT, "t=%s fps=%.0f avg=%.1fms max=%.0fms%s state=%s gc=%dms %s busy=[%s]",
+                fmtT(tS * 1000), fps, avg, maxMsSec,
+                hasPos ? String.format(Locale.ROOT, " pos=(%.0f,%.0f,%.0f) dim=%s", x, y, z, dim) : "",
+                flagStr(flags), gcMs, ex, busy);
+            synchronized (LOCK) {
+                worstSecs.add(r);
+                while (worstSecs.size() > KEEP_SECONDS) worstSecs.poll();
+            }
+        }
+    }
+
+    private static String extra() {
+        StringBuilder sb = new StringBuilder();
+        try { sb.append(Ent.info()); } catch (Throwable ignored) { }
+        try { String s = Prt.info(); if (!s.isEmpty()) sb.append(' ').append(s); } catch (Throwable ignored) { }
+        try { String s = Png.info(); if (!s.isEmpty()) sb.append(' ').append(s); } catch (Throwable ignored) { }
+        return sb.toString().trim();
+    }
+
+    /** Tiga thread paling sibuk dalam detik terakhir (CPU). */
+    private static String busyThreads() {
+        if (threads == null) return "";
+        try {
+            long[] ids = threads.getAllThreadIds();
+            Map<Long, Long> now = new HashMap<>();
+            List<long[]> deltas = new ArrayList<>();
+            for (long id : ids) {
+                long c = threads.getThreadCpuTime(id);
+                if (c < 0) continue;
+                now.put(id, c);
+                Long prev = lastThreadCpu.get(id);
+                if (prev != null && c > prev) deltas.add(new long[] {id, c - prev});
+            }
+            lastThreadCpu = now;
+            deltas.sort((a, b) -> Long.compare(b[1], a[1]));
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < Math.min(3, deltas.size()); i++) {
+                ThreadInfo ti = threads.getThreadInfo(deltas.get(i)[0]);
+                if (ti == null) continue;
+                if (i > 0) sb.append(" | ");
+                sb.append(ti.getThreadName()).append(' ')
+                    .append(String.format(Locale.ROOT, "%.0f%%", deltas.get(i)[1] / 10_000_000.0));
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
+    // =====================================================================
+    // helper stack / mod
+    // =====================================================================
+    private static final Map<String, String> modCache = new HashMap<>();
+
+    private static String modOf(String cls) {
+        String c = modCache.get(cls);
+        if (c != null) return c;
+        String r;
+        if (cls.startsWith("java.") || cls.startsWith("jdk.") || cls.startsWith("sun.") || cls.startsWith("javax.")) {
+            r = "jvm";
+        } else if (cls.startsWith("org.lwjgl.") || cls.startsWith("org.lwjgl")) {
+            r = "lwjgl";
+        } else if (cls.startsWith("net.minecraft.") || cls.startsWith("com.mojang.")) {
+            r = "minecraft";
+        } else {
+            r = null;
+            String path = cls.replace('.', '/') + ".class";
+            try {
+                for (ModContainer m : FabricLoader.getInstance().getAllMods()) {
+                    if (m.findPath(path).isPresent()) {
+                        r = m.getMetadata().getId();
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) { }
+            if (r == null) {
+                String[] p = cls.split("\\.");
+                r = "?" + (p.length >= 3 ? p[0] + "." + p[1] + "." + p[2] : cls);
+            }
+        }
+        modCache.put(cls, r);
+        return r;
+    }
+
+    private static String hintOf(String method) {
+        Matcher m = HINT_A.matcher(method);
+        if (m.matches()) return m.group(1);
+        m = HINT_B.matcher(method);
+        if (m.matches() && !HINT_IGNORE.contains(m.group(1))) return m.group(1);
+        return null;
+    }
+
+    private static String phase(StackTraceElement[] st) {
+        for (int i = 0; i < Math.min(6, st.length); i++) {
+            String c = st[i].getClassName();
+            String m = st[i].getMethodName();
+            if (c.startsWith("org.lwjgl.glfw") || m.equals("glfwSwapBuffers") || m.contains("SwapBuffers") || m.contains("swapBuffers")) {
+                return "GPU/VSync (swap buffer)";
+            }
+            if (c.startsWith("org.lwjgl.opengl") || c.startsWith("org.lwjgl.vulkan") || m.startsWith("nglGet") || m.startsWith("nglFinish")) {
+                return "driver GL/Vulkan";
+            }
+        }
+        String c0 = st[0].getClassName();
+        String m0 = st[0].getMethodName();
+        if (m0.equals("park") || m0.equals("parkNanos") || m0.equals("sleep") || m0.equals("wait") || m0.equals("await")
+            || c0.contains("LockSupport") || c0.contains("Unsafe")) {
+            return "menunggu (lock/park)";
+        }
+        if (c0.startsWith("sun.nio") || c0.startsWith("java.io") || c0.startsWith("java.util.zip") || c0.contains("FileChannel")
+            || c0.contains("ZipFile") || c0.startsWith("jdk.internal.jimage")) {
+            return "I/O file";
+        }
+        if (c0.contains("Gc") || c0.contains("GC")) return "GC";
+        return "CPU (kode jalan)";
+    }
+
+    private static String frameStr(StackTraceElement e) {
+        return shortClass(e.getClassName()) + "." + e.getMethodName();
+    }
+
+    private static String shortClass(String c) {
+        int i = c.lastIndexOf('.');
+        String pkg = i > 0 ? c.substring(0, i) : "";
+        String cn = i > 0 ? c.substring(i + 1) : c;
+        if (pkg.length() > 22) {
+            String[] parts = pkg.split("\\.");
+            pkg = parts.length > 2 ? parts[0] + "." + parts[1] + ".." + parts[parts.length - 1] : pkg;
+        }
+        return pkg.isEmpty() ? cn : pkg + "." + cn;
+    }
+
+    private static String topN(Map<String, Integer> m, int n) {
+        if (m.isEmpty()) return "-";
+        List<Map.Entry<String, Integer>> l = new ArrayList<>(m.entrySet());
+        l.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(n, l.size()); i++) {
+            if (i > 0) sb.append(" ; ");
+            sb.append(l.get(i).getKey()).append(" x").append(l.get(i).getValue());
+        }
+        return sb.toString();
+    }
+
+    private static void merge(Map<String, Integer> into, Map<String, Integer> from) {
+        for (Map.Entry<String, Integer> e : from.entrySet()) into.merge(e.getKey(), e.getValue(), Integer::sum);
+    }
+
+    private static String flagStr(int flags) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < FLAG_NAMES.length; i++) {
+            if ((flags & (1 << i)) != 0) {
+                if (sb.length() > 0) sb.append('+');
+                sb.append(FLAG_NAMES[i]);
+            }
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
+    }
+
+    private static String fmtT(long ms) {
+        long s = ms / 1000;
+        return String.format(Locale.ROOT, "%d:%02d:%02d.%03d", s / 3600, (s / 60) % 60, s % 60, ms % 1000);
+    }
+
+    private static String jesc(String s) {
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ");
+    }
+
+    private static String csv(String s) {
+        return "\"" + s.replace("\"", "'") + "\"";
+    }
+
+    // =====================================================================
+    // ringkasan
+    // =====================================================================
+    private static String buildHeader() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("=== LagLens laporan ===\n");
+        sb.append("Mulai sesi : ").append(LocalDateTime.now().minusSeconds((System.currentTimeMillis() - wallStartMs) / 1000)).append("\n");
+        sb.append("Ambang spike: ").append(spikeNs / 1_000_000L).append(" ms\n");
+        sb.append("Java        : ").append(System.getProperty("java.version")).append(" / ").append(System.getProperty("os.name")).append("\n");
+        sb.append("Heap maks   : ").append(Runtime.getRuntime().maxMemory() / (1024 * 1024)).append(" MB, CPU: ").append(Runtime.getRuntime().availableProcessors()).append(" core\n");
+        try { sb.append("Setelan     : ").append(Cfg.info()).append("\n"); } catch (Throwable ignored) { }
+        sb.append("GC          : ");
+        for (GarbageCollectorMXBean g : gcs) sb.append(g.getName()).append("; ");
+        sb.append("\n");
+        List<String> mods = new ArrayList<>();
+        try {
+            for (ModContainer m : FabricLoader.getInstance().getAllMods()) {
+                if (m.getContainingMod().isPresent()) continue;
+                mods.add(m.getMetadata().getId() + " " + m.getMetadata().getVersion().getFriendlyString());
+            }
+        } catch (Throwable ignored) { }
+        mods.sort(String::compareTo);
+        sb.append("Mod (").append(mods.size()).append("): ").append(String.join(", ", mods)).append("\n");
+        return sb.toString();
+    }
+
+    private static void safeWriteSummary(boolean fin) {
+        try {
+            writeSummary(fin);
+        } catch (Throwable t) {
+            System.err.println("[LagLens] summary: " + t);
+        }
+    }
+
+    private static double percentile(double p) {
+        long target = (long) Math.ceil(totalFrames * p);
+        long acc = 0;
+        for (int i = 0; i < HIST_N; i++) {
+            acc += hist[i];
+            if (acc >= target) return i / 2.0;
+        }
+        return (HIST_N - 1) / 2.0;
+    }
+
+    private static void writeSummary(boolean fin) throws IOException {
+        if (dir == null) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append(header);
+        synchronized (LOCK) {
+            double secsTotal = (System.nanoTime() - sessionStartNs) / 1e9;
+            sb.append(String.format(Locale.ROOT, "Durasi      : %.0f detik%s\n", secsTotal, fin ? " (final)" : " (sementara)"));
+            sb.append(String.format(Locale.ROOT, "Frame       : %d, rata-rata %.1f ms (%.0f FPS), p50=%.1f p95=%.1f p99=%.1f maks=%.0f ms\n",
+                totalFrames, totalFrames > 0 ? totalMs / totalFrames : 0, totalMs > 0 ? totalFrames * 1000.0 / totalMs : 0,
+                percentile(0.5), percentile(0.95), percentile(0.99), maxMs));
+            sb.append(String.format(Locale.ROOT, "Spike (>=%d ms): %d kali (%.2f%% frame)\n", spikeNs / 1_000_000L, spikeCount,
+                totalFrames > 0 ? spikeCount * 100.0 / totalFrames : 0));
+            if (spikeCount > 0) {
+                sb.append(String.format(Locale.ROOT, "Spike yang bertepatan dengan GC: %d dari %d (total jeda GC %.0f ms)\n", spikesWithGc, spikeCount, gcSpikeMs));
+                if (cpuRatioN > 0) {
+                    double r = cpuRatioSumSpike / cpuRatioN * 100;
+                    sb.append(String.format(Locale.ROOT, "Rata-rata CPU thread render saat spike: %.0f%% %s\n", r,
+                        r < 40 ? "(rendah = thread render banyak MENUNGGU: GPU/driver/IO/lock)" : "(tinggi = thread render sibuk MENGHITUNG: CPU)"));
+                }
+            }
+            sb.append("\n--- Korelasi gerakan (status pemain vs spike) ---\n");
+            sb.append("status        frame%   spike%   rata2ms   lift(>1 = lebih sering lag)\n");
+            for (int i = 0; i < FLAG_NAMES.length; i++) {
+                if (flagFrames[i] == 0 && flagSpikes[i] == 0) continue;
+                double fp = totalFrames > 0 ? flagFrames[i] * 100.0 / totalFrames : 0;
+                double sp = spikeCount > 0 ? flagSpikes[i] * 100.0 / spikeCount : 0;
+                double lift = fp > 0 ? sp / fp : 0;
+                sb.append(String.format(Locale.ROOT, "%-13s %6.1f   %6.1f   %7.1f   %.2f\n", FLAG_NAMES[i], fp, sp,
+                    flagFrames[i] > 0 ? flagMs[i] / flagFrames[i] : 0, lift));
+            }
+
+            sb.append("\n--- Fase saat spike (dari sampel stack) ---\n").append(topN(phaseCount, 6)).append("\n");
+            sb.append("\n--- Frame teratas saat spike (sampel=").append(totalSamples).append(") ---\n");
+            appendRank(sb, topFrameCount, 15);
+            sb.append("\n--- Mod pertama di stack saat spike ---\n");
+            appendRank(sb, modFrameCount, 12);
+            sb.append("\n--- Mod yang muncul di stack saat spike (inklusif) ---\n");
+            appendRank(sb, modInclusive, 15);
+            if (!hintCount.isEmpty()) {
+                sb.append("\n--- Mixin handler yang muncul ---\n");
+                appendRank(sb, hintCount, 12);
+            }
+
+            sb.append("\n--- Lokasi paling lag (per chunk 16x16; min 20 frame) ---\n");
+            List<Region> rl = new ArrayList<>();
+            for (Region r : regions.values()) if (r.frames >= 20) rl.add(r);
+            rl.sort((a, b) -> {
+                int c = Long.compare(b.spikes, a.spikes);
+                return c != 0 ? c : Double.compare(b.sumMs / b.frames, a.sumMs / a.frames);
+            });
+            for (int i = 0; i < Math.min(15, rl.size()); i++) {
+                Region r = rl.get(i);
+                sb.append(String.format(Locale.ROOT, "x=%.0f..%.0f z=%.0f..%.0f dim=%s  frame=%d rata2=%.1fms maks=%.0fms spike=%d\n",
+                    r.x, r.x + 15, r.z, r.z + 15, r.dim, r.frames, r.sumMs / r.frames, r.maxMs, r.spikes));
+            }
+            if (rl.isEmpty()) sb.append("(belum cukup data)\n");
+
+            sb.append("\n--- Detik terburuk (FPS terendah) ---\n");
+            List<SecRec> sl = new ArrayList<>(worstSecs);
+            sl.sort((a, b) -> Double.compare(b.avgMs, a.avgMs));
+            for (SecRec r : sl) sb.append(r.text).append('\n');
+
+            sb.append("\n--- Spike terburuk (").append(worstSpikes.size()).append(" teratas) ---\n");
+            List<SpikeRec> pl = new ArrayList<>(worstSpikes);
+            pl.sort((a, b) -> Double.compare(b.durMs, a.durMs));
+            int n = 1;
+            for (SpikeRec r : pl) sb.append(r.text.replaceFirst("^#", "#" + (n++))).append('\n');
+        }
+        byte[] data = sb.toString().getBytes(StandardCharsets.UTF_8);
+        Path tmp = sessionDir.resolve("summary.tmp");
+        Files.write(tmp, data);
+        Files.move(tmp, sessionDir.resolve("summary.txt"), StandardCopyOption.REPLACE_EXISTING);
+        Path tmp2 = dir.resolve("latest-summary.tmp");
+        Files.write(tmp2, data);
+        Files.move(tmp2, dir.resolve("latest-summary.txt"), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    private static void appendRank(StringBuilder sb, Map<String, Integer> m, int n) {
+        if (m.isEmpty()) {
+            sb.append("(tidak ada data)\n");
+            return;
+        }
+        List<Map.Entry<String, Integer>> l = new ArrayList<>(m.entrySet());
+        l.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        int total = 0;
+        for (Map.Entry<String, Integer> e : l) total += e.getValue();
+        for (int i = 0; i < Math.min(n, l.size()); i++) {
+            sb.append(String.format(Locale.ROOT, "%5.1f%%  %s\n", l.get(i).getValue() * 100.0 / Math.max(1, totalSamples > 0 && m != topFrameCount && m != modFrameCount ? totalSamples : total),
+                l.get(i).getKey()));
+        }
+    }
+}

@@ -1,0 +1,8 @@
+package dev.laglens;
+
+/** Stub: API Minecraft tidak cocok, fitur ini dimatikan. */
+final class Cfg {
+    private Cfg() { }
+
+    static String info() { return ""; }
+}

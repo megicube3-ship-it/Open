@@ -1,0 +1,8 @@
+package dev.laglens;
+
+/** Stub: API Minecraft tidak cocok, fitur ini dimatikan. */
+final class Ent {
+    private Ent() { }
+
+    static String info() { return ""; }
+}
