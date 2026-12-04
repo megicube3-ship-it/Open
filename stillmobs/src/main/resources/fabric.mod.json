@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "stillmobs",
+  "version": "${version}",
+  "name": "StillMobs",
+  "description": "Membekukan animasi mob dan menyembunyikan entity yang jauh supaya FPS naik (ekstrem). Atur di config/stillmobs.properties.",
+  "authors": ["stepenssx-lag-tools"],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["dev.stillmobs.StillMobsMod"]
+  },
+  "mixins": ["stillmobs.mixins.json"],
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": ">=1.21.9",
+    "java": ">=21"
+  }
+}

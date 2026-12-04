@@ -1,0 +1,7 @@
+{
+  "required": false,
+  "package": "dev.stillmobs.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": ["FreezeMixin", "CullMixin"],
+  "injectors": { "defaultRequire": 0 }
+}

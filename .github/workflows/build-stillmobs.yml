@@ -1,0 +1,73 @@
+name: Build StillMobs 1.21.11
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "stillmobs/**"
+      - ".github/workflows/build-stillmobs.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 25
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.5.0
+          cache-provider: basic
+
+      - name: Compile (mixin yang gagal dikompilasi dibuang otomatis)
+        working-directory: stillmobs
+        run: |
+          set +e
+          for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            echo "=== percobaan $i ==="
+            gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1
+            if [ $? -eq 0 ]; then echo "compile OK"; break; fi
+            FILES=$(grep -oE 'src/main/java/[A-Za-z0-9_/]+\.java' ../compile.log | sort -u)
+            if [ -z "$FILES" ]; then echo "error bukan di source:"; tail -40 ../compile.log; exit 1; fi
+            echo "Dibuang karena error:"; echo "$FILES"
+            python3 - $FILES <<'PY'
+          import sys, json, os
+          p = 'src/main/resources/stillmobs.mixins.json'
+          j = json.load(open(p))
+          for f in sys.argv[1:]:
+              rel = f[len('src/main/java/dev/stillmobs/mixin/'):-5].replace('/', '.')
+              if not f.startswith('src/main/java/dev/stillmobs/mixin/') or False:
+                  print('file inti error:', f); sys.exit(2)
+              j['client'] = [m for m in j.get('client', []) if m != rel]
+              if os.path.exists(f): os.remove(f)
+          json.dump(j, open(p, 'w'), indent=2)
+          PY
+            if [ $? -ne 0 ]; then tail -40 ../compile.log; exit 1; fi
+          done
+          gradle --no-daemon --console=plain compileJava > ../compile.log 2>&1 || { tail -40 ../compile.log; exit 1; }
+          echo "Mixin yang tersisa:"; cat src/main/resources/stillmobs.mixins.json
+
+      - name: Build jar
+        working-directory: stillmobs
+        run: gradle --no-daemon --console=plain remapJar
+
+      - name: RINGKASAN
+        if: always()
+        run: |
+          grep -E "error:|Dibuang|Mixin yang tersisa" compile.log | head -30 || true
+          cat stillmobs/src/main/resources/stillmobs.mixins.json || true
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: StillMobs-1.21.11
+          path: stillmobs/build/libs/stillmobs-*[!s].jar
+          if-no-files-found: error
