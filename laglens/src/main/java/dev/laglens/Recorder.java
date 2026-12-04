@@ -103,7 +103,7 @@ public final class Recorder {
     private static final double[] flagMs = new double[FLAG_NAMES.length];
 
     private static final class Region {
-        long frames; double sumMs; double maxMs; long spikes; double x, z; String dim = "?";
+        long frames; double sumMs; double maxMs; long spikes; double x, z; String dim = "?"; double cpuMs; long cpuN;
     }
 
     private static final Map<Long, Region> regions = new HashMap<>();
@@ -123,6 +123,14 @@ public final class Recorder {
 
     // profiler thread lain (Thread-10, Thread-11, dll)
     private static volatile long[] hotIds = new long[0];
+
+    // sensus objek (mob / block entity / block) + regresi terhadap CPU render per frame
+    private static final Map<String, double[]> reg = new HashMap<>();
+    private static long gN;
+    private static double gSy, gSyy;
+    private static Map<String, Integer> blkCache;
+    private static volatile String latestScene = "";
+    private static final PriorityQueue<SecRec> worstCpu = new PriorityQueue<>(Comparator.comparingDouble((SecRec s) -> s.avgMs));
     private static final Map<String, TProf> tprofs = new HashMap<>();
 
     private static final class TProf {
@@ -440,6 +448,7 @@ public final class Recorder {
                 r.sumMs += durMs;
                 if (durMs > r.maxMs) r.maxMs = durMs;
                 if (spike) r.spikes++;
+                if (cpuNs >= 0) { r.cpuMs += cpuNs / 1e6; r.cpuN++; }
                 if (r.dim.equals("?")) {
                     dimName = Pos.dim();
                     r.dim = dimName;
@@ -491,6 +500,7 @@ public final class Recorder {
             final long frames = secFrames;
             final double sum = secSumMs, mx = secMaxMs;
             final double cpuPct = secWallNs > 0 ? secCpuNs * 100.0 / secWallNs : -1;
+            final double cpuMsFrame = secCpuNs > 0 && secFrames > 0 ? secCpuNs / 1e6 / secFrames : -1;
             final double px = endPos[0], py = endPos[1], pz = endPos[2];
             final int ff = flags;
             final long gcc = gcCount, gct = gcMs;
@@ -498,7 +508,7 @@ public final class Recorder {
             final long elapsedNs = end - lastSecNs;
             io.submit(() -> {
                 try {
-                    handleSecond(tS, frames, sum, mx, cpuPct, hp, px, py, pz, ff, gcc, gct, elapsedNs);
+                    handleSecond(tS, frames, sum, mx, cpuPct, hp, px, py, pz, ff, gcc, gct, elapsedNs, cpuMsFrame);
                 } catch (Throwable t) {
                     System.err.println("[LagLens] second handler: " + t);
                 }
@@ -586,6 +596,7 @@ public final class Recorder {
         if (cpuRatio >= 0) sb.append(String.format(Locale.ROOT, " cpuThreadRender=%.0f%%", cpuRatio * 100));
         sb.append(" sampel=").append(smp.size());
         sb.append(' ').append(extra());
+        sb.append(" scene=[").append(latestScene).append(']');
         sb.append("\n");
         if (!tops.isEmpty()) {
             sb.append("    frame teratas : ").append(topN(tops, 4)).append("\n");
@@ -658,7 +669,7 @@ public final class Recorder {
     // =====================================================================
     private static void handleSecond(long tS, long frames, double sumMs, double maxMsSec, double cpuPct,
                                      boolean hasPos, double x, double y, double z, int flags,
-                                     long gcCount, long gcMs, long elapsedNs) {
+                                     long gcCount, long gcMs, long elapsedNs, double cpuMsFrame) {
         double secs = Math.max(0.001, elapsedNs / 1_000_000_000.0);
         double fps = frames / secs;
         double avg = frames > 0 ? sumMs / frames : 0;
@@ -679,6 +690,13 @@ public final class Recorder {
         } catch (IOException ignored) { }
 
         boolean loadSec = (flags & (1 << 10)) != 0;
+        if (hasPos) {
+            try {
+                census(tS, frames, loadSec, cpuMsFrame, fps, avg, x, y, z, dim);
+            } catch (Throwable t) {
+                System.err.println("[LagLens] census: " + t);
+            }
+        }
         if (frames > 3 && !loadSec) {
             synchronized (LOCK) {
                 playSecs++;
@@ -700,6 +718,61 @@ public final class Recorder {
                 while (worstSecs.size() > KEEP_SECONDS) worstSecs.poll();
             }
         }
+    }
+
+    private static void census(long tS, long frames, boolean loadSec, double cpuMsFrame,
+                               double fps, double avg, double x, double y, double z, String dim) {
+        Map<String, Integer> cen = new HashMap<>();
+        try { SceneEnt.count(cen); } catch (Throwable ignored) { }
+        if (blkCache == null || tS % 5 == 0) {
+            Map<String, Integer> b = new HashMap<>();
+            try { SceneBe.count(b); } catch (Throwable ignored) { }
+            try { SceneBlk.count(b); } catch (Throwable ignored) { }
+            blkCache = b;
+        }
+        cen.putAll(blkCache);
+        latestScene = sceneStr(cen, "mob:", 5) + " " + sceneStr(cen, "be:", 3);
+        if (loadSec || frames <= 3 || cpuMsFrame < 0 || cen.isEmpty()) return;
+        synchronized (LOCK) {
+            gN++;
+            gSy += cpuMsFrame;
+            gSyy += cpuMsFrame * cpuMsFrame;
+            for (Map.Entry<String, Integer> e : cen.entrySet()) {
+                if (!reg.containsKey(e.getKey())) {
+                    if (reg.size() >= 600) continue;
+                    reg.put(e.getKey(), new double[] {gN - 1, 0, gSy - cpuMsFrame, 0, 0, gSyy - cpuMsFrame * cpuMsFrame});
+                }
+            }
+            for (Map.Entry<String, double[]> e : reg.entrySet()) {
+                Integer c = cen.get(e.getKey());
+                double xv = c == null ? 0 : c;
+                double[] a = e.getValue();
+                a[0]++;
+                a[1] += xv;
+                a[2] += cpuMsFrame;
+                a[3] += xv * xv;
+                a[4] += xv * cpuMsFrame;
+                a[5] += cpuMsFrame * cpuMsFrame;
+            }
+            SecRec r = new SecRec();
+            r.avgMs = cpuMsFrame;
+            r.text = String.format(Locale.ROOT, "t=%s cpuRender=%.1fms/frame fps=%.0f pos=(%.0f,%.0f,%.0f) dim=%s\n    mob: %s\n    block entity: %s\n    block terbanyak: %s",
+                fmtT(tS * 1000), cpuMsFrame, fps, x, y, z, dim, sceneStr(cen, "mob:", 8), sceneStr(cen, "be:", 8), sceneStr(cen, "blk:", 6));
+            worstCpu.add(r);
+            while (worstCpu.size() > 8) worstCpu.poll();
+        }
+    }
+
+    private static String sceneStr(Map<String, Integer> cen, String prefix, int n) {
+        List<Map.Entry<String, Integer>> l = new ArrayList<>();
+        for (Map.Entry<String, Integer> e : cen.entrySet()) if (e.getKey().startsWith(prefix)) l.add(e);
+        l.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < Math.min(n, l.size()); i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(l.get(i).getKey().substring(prefix.length())).append('=').append(l.get(i).getValue());
+        }
+        return sb.length() == 0 ? "-" : sb.toString();
     }
 
     private static String extra() {
@@ -985,17 +1058,60 @@ public final class Recorder {
                 }
             }
 
+            sb.append("\n--- OBJEK YANG MEMBEBANI CPU RENDER (regresi per detik: CPU thread render per frame vs jumlah objek) ---\n");
+            sb.append("Catatan: ini KORELASI, bukan bukti sebab. 'slope' = tambahan ms CPU per frame untuk tiap +1 objek.\n");
+            if (gN < 30) {
+                sb.append("(belum cukup data: butuh minimal 30 detik gameplay dengan sensus aktif; kalau kosong terus, fitur sensus mati karena API)\n");
+            } else {
+                double ym = gSy / gN;
+                double vy = gSyy / gN - ym * ym;
+                sb.append(String.format(Locale.ROOT, "Detik dianalisis: %d, CPU render rata-rata %.1f ms/frame (sd %.1f)\n", gN, ym, Math.sqrt(Math.max(0, vy))));
+                for (String pre : new String[] {"mob:", "be:", "blk:"}) {
+                    List<String[]> rows = new ArrayList<>();
+                    List<Double> sc = new ArrayList<>();
+                    for (Map.Entry<String, double[]> e : reg.entrySet()) {
+                        if (!e.getKey().startsWith(pre)) continue;
+                        double[] a = e.getValue();
+                        double n = a[0];
+                        if (n < 30) continue;
+                        double vx = a[3] / n - (a[1] / n) * (a[1] / n);
+                        double vyy = a[5] / n - (a[2] / n) * (a[2] / n);
+                        if (vx < 1e-6 || vyy < 1e-9) continue;
+                        double cov = a[4] / n - (a[1] / n) * (a[2] / n);
+                        double r = cov / Math.sqrt(vx * vyy);
+                        double slope = cov / vx;
+                        if (r < 0.25 || slope <= 0) continue;
+                        rows.add(new String[] {e.getKey().substring(pre.length()),
+                            String.format(Locale.ROOT, "r=%.2f slope=%.3fms/objek rata2=%.1f (sd %.1f) => +%.2fms bila +1 sd", r, slope, a[1] / n, Math.sqrt(vx), slope * Math.sqrt(vx))});
+                        sc.add(r);
+                    }
+                    Integer[] idx = new Integer[rows.size()];
+                    for (int i = 0; i < idx.length; i++) idx[i] = i;
+                    java.util.Arrays.sort(idx, (a, b) -> Double.compare(sc.get(b), sc.get(a)));
+                    sb.append(pre.equals("mob:") ? "[Mob/entity]\n" : pre.equals("be:") ? "[Block entity]\n" : "[Block]\n");
+                    for (int i = 0; i < Math.min(pre.equals("blk:") ? 10 : 8, idx.length); i++) {
+                        sb.append("  ").append(rows.get(idx[i])[0]).append("  ").append(rows.get(idx[i])[1]).append('\n');
+                    }
+                    if (idx.length == 0) sb.append("  (tidak ada yang berkorelasi >= 0.25)\n");
+                }
+            }
+            sb.append("\n--- Detik dengan CPU render tertinggi + isi sekitarnya ---\n");
+            List<SecRec> wl = new ArrayList<>(worstCpu);
+            wl.sort((a, b) -> Double.compare(b.avgMs, a.avgMs));
+            for (SecRec r : wl) sb.append(r.text).append('\n');
+
             sb.append("\n--- Lokasi paling lag (per chunk 16x16; min 20 frame) ---\n");
             List<Region> rl = new ArrayList<>();
             for (Region r : regions.values()) if (r.frames >= 20) rl.add(r);
             rl.sort((a, b) -> {
+                double ca = a.cpuN > 0 ? a.cpuMs / a.cpuN : 0, cb = b.cpuN > 0 ? b.cpuMs / b.cpuN : 0;
                 int c = Long.compare(b.spikes, a.spikes);
-                return c != 0 ? c : Double.compare(b.sumMs / b.frames, a.sumMs / a.frames);
+                return c != 0 ? c : Double.compare(cb, ca);
             });
             for (int i = 0; i < Math.min(15, rl.size()); i++) {
                 Region r = rl.get(i);
-                sb.append(String.format(Locale.ROOT, "x=%.0f..%.0f z=%.0f..%.0f dim=%s  frame=%d rata2=%.1fms maks=%.0fms spike=%d\n",
-                    r.x, r.x + 15, r.z, r.z + 15, r.dim, r.frames, r.sumMs / r.frames, r.maxMs, r.spikes));
+                sb.append(String.format(Locale.ROOT, "x=%.0f..%.0f z=%.0f..%.0f dim=%s  frame=%d rata2=%.1fms maks=%.0fms spike=%d cpuRender=%.1fms\n",
+                    r.x, r.x + 15, r.z, r.z + 15, r.dim, r.frames, r.sumMs / r.frames, r.maxMs, r.spikes, r.cpuN > 0 ? r.cpuMs / r.cpuN : -1.0));
             }
             if (rl.isEmpty()) sb.append("(belum cukup data)\n");
 

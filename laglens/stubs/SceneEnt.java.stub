@@ -1,0 +1,10 @@
+package dev.laglens;
+
+import java.util.Map;
+
+/** Stub: API Minecraft tidak cocok, fitur ini dimatikan. */
+final class SceneEnt {
+    private SceneEnt() { }
+
+    static void count(Map<String, Integer> out) { }
+}
