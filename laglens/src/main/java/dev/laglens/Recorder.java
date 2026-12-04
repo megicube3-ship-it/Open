@@ -117,6 +117,19 @@ public final class Recorder {
     private static double cpuRatioSumSpike;
     private static long cpuRatioN;
 
+    // profiler thread lain (Thread-10, Thread-11, dll)
+    private static volatile long[] hotIds = new long[0];
+    private static final Map<String, TProf> tprofs = new HashMap<>();
+
+    private static final class TProf {
+        long samples, running;
+        final Map<String, Integer> top = new HashMap<>();
+        final Map<String, Integer> first = new HashMap<>();
+        final Map<String, Integer> incl = new HashMap<>();
+        final Map<String, Integer> phase = new HashMap<>();
+        final Map<String, String> example = new HashMap<>();
+    }
+
     // 1 detik
     private static long secFrames;
     private static double secSumMs, secMaxMs, secCpuNs, secWallNs;
@@ -187,6 +200,7 @@ public final class Recorder {
 
         Thread wd = daemon(Recorder::watchdog, "LagLens-Watchdog");
         wd.start();
+        if (threads != null) daemon(Recorder::profiler, "LagLens-Profiler").start();
 
         io.submit(() -> header = buildHeader());
         System.out.println("[LagLens] aktif. Output: " + sessionDir
@@ -251,6 +265,55 @@ public final class Recorder {
                     samples.add(new Sample(cur, st));
                     count++;
                     lastSample = now;
+                }
+            } catch (Throwable ignored) { }
+        }
+    }
+
+    // =====================================================================
+    // profiler: sampel stack thread yang sibuk (selain thread render juga)
+    // =====================================================================
+    private static void profiler() {
+        while (true) {
+            try {
+                Thread.sleep(40);
+            } catch (InterruptedException e) {
+                return;
+            }
+            long[] ids = hotIds;
+            if (ids.length == 0 || threads == null) continue;
+            try {
+                ThreadInfo[] infos = threads.getThreadInfo(ids, 32);
+                for (ThreadInfo ti : infos) {
+                    if (ti == null) continue;
+                    StackTraceElement[] st = ti.getStackTrace();
+                    if (st.length == 0) continue;
+                    String name = ti.getThreadName().replaceAll("#\\d+$", "#n");
+                    String top = frameStr(st[0]);
+                    String ph = phase(st);
+                    String first = null;
+                    Set<String> seen = new HashSet<>();
+                    for (StackTraceElement e : st) {
+                        String mod = modOf(e.getClassName());
+                        if (!mod.equals("jvm") && !mod.equals("minecraft")) {
+                            seen.add(mod);
+                            if (first == null && !mod.equals("lwjgl")) first = mod + " :: " + frameStr(e);
+                        }
+                    }
+                    if (first == null) first = "(vanilla/JVM/lwjgl)";
+                    StringBuilder ex = new StringBuilder();
+                    for (int i = 0; i < Math.min(14, st.length); i++) ex.append("        ").append(st[i]).append('\n');
+                    boolean run = ti.getThreadState() == Thread.State.RUNNABLE;
+                    synchronized (LOCK) {
+                        TProf tp = tprofs.computeIfAbsent(name, k -> new TProf());
+                        tp.samples++;
+                        if (run) tp.running++;
+                        tp.top.merge(top, 1, Integer::sum);
+                        tp.first.merge(first, 1, Integer::sum);
+                        tp.phase.merge(ph, 1, Integer::sum);
+                        for (String m : seen) tp.incl.merge(m, 1, Integer::sum);
+                        if (tp.example.size() < 40) tp.example.putIfAbsent(top, ex.toString());
+                    }
                 }
             } catch (Throwable ignored) { }
         }
@@ -639,6 +702,13 @@ public final class Recorder {
             }
             lastThreadCpu = now;
             deltas.sort((a, b) -> Long.compare(b[1], a[1]));
+            List<Long> hot = new ArrayList<>();
+            for (int i = 0; i < Math.min(5, deltas.size()); i++) {
+                if (deltas.get(i)[1] > 100_000_000L) hot.add(deltas.get(i)[0]);
+            }
+            long[] ha = new long[hot.size()];
+            for (int i = 0; i < ha.length; i++) ha[i] = hot.get(i);
+            if (ha.length > 0 || hotIds.length == 0) hotIds = ha;
             StringBuilder sb = new StringBuilder();
             for (int i = 0; i < Math.min(3, deltas.size()); i++) {
                 ThreadInfo ti = threads.getThreadInfo(deltas.get(i)[0]);
@@ -861,6 +931,27 @@ public final class Recorder {
             if (!hintCount.isEmpty()) {
                 sb.append("\n--- Mixin handler yang muncul ---\n");
                 appendRank(sb, hintCount, 12);
+            }
+
+            sb.append("\n--- PROFIL THREAD SIBUK (sampel tiap 40ms, seluruh sesi) ---\n");
+            List<Map.Entry<String, TProf>> tl = new ArrayList<>(tprofs.entrySet());
+            tl.sort((a, b) -> Long.compare(b.getValue().samples, a.getValue().samples));
+            for (int ti = 0; ti < Math.min(6, tl.size()); ti++) {
+                TProf tp = tl.get(ti).getValue();
+                sb.append(String.format(Locale.ROOT, "[%s] sampel=%d runnable=%.0f%%\n", tl.get(ti).getKey(), tp.samples, tp.running * 100.0 / tp.samples));
+                sb.append("  fase   : ").append(topN(tp.phase, 4)).append("\n");
+                List<Map.Entry<String, Integer>> l = new ArrayList<>(tp.top.entrySet());
+                l.sort((a, b) -> Integer.compare(b.getValue(), a.getValue()));
+                for (int i = 0; i < Math.min(8, l.size()); i++) {
+                    sb.append(String.format(Locale.ROOT, "  %5.1f%% %s\n", l.get(i).getValue() * 100.0 / tp.samples, l.get(i).getKey()));
+                }
+                sb.append("  mod pertama: ").append(topN(tp.first, 5)).append("\n");
+                sb.append("  mod di stack: ").append(topN(tp.incl, 8)).append("\n");
+                if (!l.isEmpty()) {
+                    sb.append("  stack contoh untuk ").append(l.get(0).getKey()).append(":\n");
+                    String ex = tp.example.get(l.get(0).getKey());
+                    if (ex != null) sb.append(ex);
+                }
             }
 
             sb.append("\n--- Lokasi paling lag (per chunk 16x16; min 20 frame) ---\n");
