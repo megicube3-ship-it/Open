@@ -3,6 +3,7 @@ package dev.stillmobs.mixin;
 import dev.stillmobs.Cfg;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.client.renderer.culling.Frustum;
 import net.minecraft.client.renderer.entity.EntityRenderer;
 import net.minecraft.client.renderer.entity.state.EntityRenderState;
@@ -23,6 +24,11 @@ public abstract class CullMixin<T extends Entity, S extends EntityRenderState> {
             LocalPlayer me = Minecraft.getInstance().player;
             if (me == null || entity == me || me.getVehicle() == entity) return;
             double limit;
+            Double byType = Cfg.cullType.get(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).getPath());
+            if (byType != null) {
+                if (entity.distanceToSqr(me) > byType) cir.setReturnValue(false);
+                return;
+            }
             if (entity instanceof Player) limit = Cfg.cullPlayersSq;
             else if (entity instanceof LivingEntity) limit = Cfg.cullMobsSq;
             else limit = Cfg.cullOthersSq;
