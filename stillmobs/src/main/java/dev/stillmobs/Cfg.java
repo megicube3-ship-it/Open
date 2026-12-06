@@ -28,7 +28,7 @@ public final class Cfg {
     public static volatile int nameTagMax = 16;
     public static volatile double nameTagMaxSq = 16 * 16;
     public static volatile Map<String, Double> cullType = new HashMap<>();
-    public static volatile String cullTypeRaw = "villager:14,zombie_villager:14,wandering_trader:14";
+    public static volatile String cullTypeRaw = "villager:3,zombie_villager:3,wandering_trader:3";
 
     public static void load() throws IOException {
         Path f = FabricLoader.getInstance().getConfigDir().resolve("stillmobs.properties");
@@ -42,6 +42,8 @@ public final class Cfg {
         cullMobs = Integer.parseInt(p.getProperty("cullMobs", "24").trim());
         cullPlayers = Integer.parseInt(p.getProperty("cullPlayers", "64").trim());
         cullOthers = Integer.parseInt(p.getProperty("cullOthers", "20").trim());
+        if (!"2".equals(p.getProperty("cfgVersion"))) p.remove("cullType");
+        p.setProperty("cfgVersion", "2");
         noShadows = Boolean.parseBoolean(p.getProperty("noShadows", "true"));
         nameTagMax = Integer.parseInt(p.getProperty("nameTagMax", "16").trim());
         nameTagMaxSq = (double) nameTagMax * nameTagMax;
