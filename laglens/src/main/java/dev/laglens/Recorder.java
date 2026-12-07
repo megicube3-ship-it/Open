@@ -47,6 +47,15 @@ public final class Recorder {
     private static long sampleEveryNs = 8_000_000L;
     private static boolean enabled = true;
     private static boolean threadCpu = true;
+    private static double dropMs = 25.0;               // jarak antar frame >= ini dianggap "drop frame" (frames.csv)
+
+    // ---- pencatat drop frame (jarak mulai-ke-mulai antar frame) ----
+    private static long lastStartNs;
+    private static long curIntervalNs;
+    private static BufferedWriter framesOut;
+    private static final List<double[]> drops = new ArrayList<>(); // {t_s, interval, dur, cpuRatio(-1), gcMs}
+    private static long dropFramesSeen;                             // frame non-loading yang diamati
+    private static final int MAX_DROPS = 60000;
 
     private static final int MAX_SAMPLES = 300;
     private static final int KEEP_SPIKES = 60;
@@ -202,6 +211,10 @@ public final class Recorder {
                 StandardOpenOption.CREATE, StandardOpenOption.APPEND);
             timelineOut.write("t_s,fps,avg_ms,max_ms,heap_mb,gc_count,gc_ms,main_cpu_pct,x,y,z,dim,flags,extra,busy_threads\n");
             timelineOut.flush();
+            framesOut = Files.newBufferedWriter(sessionDir.resolve("frames.csv"), StandardCharsets.UTF_8,
+                StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            framesOut.write("jam,t_s,interval_ms,render_ms,gap_luar_ms,cpu_render_pct,gc_ms\n");
+            framesOut.flush();
         } catch (IOException e) {
             System.err.println("[LagLens] cannot create output: " + e);
             enabled = false;
@@ -236,9 +249,15 @@ public final class Recorder {
                 try (var r = Files.newBufferedReader(cfg)) { p.load(r); }
             }
             enabled = Boolean.parseBoolean(p.getProperty("enabled", "true"));
-            spikeNs = Long.parseLong(p.getProperty("spikeMs", "80").trim()) * 1_000_000L;
-            sampleAfterNs = Long.parseLong(p.getProperty("sampleAfterMs", "25").trim()) * 1_000_000L;
-            sampleEveryNs = Long.parseLong(p.getProperty("sampleEveryMs", "8").trim()) * 1_000_000L;
+            if (!"2".equals(p.getProperty("cfgVersion"))) { // ambang lama (80 ms) terlalu tinggi untuk drop frame
+                p.remove("spikeMs"); p.remove("sampleAfterMs"); p.remove("sampleEveryMs");
+            }
+            p.setProperty("cfgVersion", "2");
+            spikeNs = Long.parseLong(p.getProperty("spikeMs", "30").trim()) * 1_000_000L;
+            sampleAfterNs = Long.parseLong(p.getProperty("sampleAfterMs", "10").trim()) * 1_000_000L;
+            sampleEveryNs = Long.parseLong(p.getProperty("sampleEveryMs", "3").trim()) * 1_000_000L;
+            dropMs = Double.parseDouble(p.getProperty("dropMs", "25").trim());
+            p.setProperty("dropMs", Double.toString(dropMs));
             threadCpu = Boolean.parseBoolean(p.getProperty("threadCpu", "true"));
             p.setProperty("enabled", Boolean.toString(enabled));
             p.setProperty("spikeMs", Long.toString(spikeNs / 1_000_000L));
@@ -343,6 +362,8 @@ public final class Recorder {
         if (renderThread == null) renderThread = Thread.currentThread();
         seq++;
         frameSeq = seq;
+        curIntervalNs = lastStartNs == 0 ? 0 : now - lastStartNs;
+        lastStartNs = now;
         startCpu = threads != null ? safeCpu() : 0L;
         haveStart = Pos.read(startPos);
         frameStartNs = now;
@@ -420,6 +441,25 @@ public final class Recorder {
         long dGcMs = gcMs - lastGcMs;
         lastGcCount = gcCount;
         lastGcMs = gcMs;
+
+        if (!loading && end > warmUntilNs) {
+            dropFramesSeen++;
+            double intMs = curIntervalNs / 1e6;
+            if (curIntervalNs > 0 && intMs >= dropMs) {
+                final double tS = (end - sessionStartNs) / 1e9;
+                final double cr = cpuNs >= 0 && durNs > 0 ? (double) cpuNs / durNs : -1;
+                final double[] rec = {tS, intMs, durMs, cr, (double) dGcMs};
+                synchronized (drops) { if (drops.size() < MAX_DROPS) drops.add(rec); }
+                final long wallMs = wallStartMs + (end - sessionStartNs) / 1_000_000L;
+                io.submit(() -> {
+                    try {
+                        framesOut.write(String.format(Locale.ROOT, "%s,%.3f,%.1f,%.1f,%.1f,%.0f,%d\n",
+                            java.time.LocalTime.ofInstant(java.time.Instant.ofEpochMilli(wallMs), java.time.ZoneId.systemDefault()).format(DateTimeFormatter.ofPattern("HH:mm:ss.SSS")),
+                            rec[0], rec[1], rec[2], Math.max(0, rec[1] - rec[2]), rec[3] < 0 ? -1.0 : rec[3] * 100, (long) rec[4]));
+                    } catch (Throwable ignored) { }
+                });
+            }
+        }
 
         synchronized (LOCK) {
           if (loading) {
@@ -988,8 +1028,67 @@ public final class Recorder {
         return sb.toString();
     }
 
+    private static void appendDropAnalysis(StringBuilder sb) {
+        List<double[]> d;
+        synchronized (drops) { d = new ArrayList<>(drops); }
+        sb.append("\n--- DROP FRAME BERKALA (jarak mulai-ke-mulai antar frame >= ").append(String.format(Locale.ROOT, "%.0f", dropMs)).append(" ms; frames.csv) ---\n");
+        sb.append(String.format(Locale.ROOT, "Frame diamati (di luar loading/warm-up): %d, drop: %d (%.2f%%)\n",
+            dropFramesSeen, d.size(), dropFramesSeen > 0 ? d.size() * 100.0 / dropFramesSeen : 0));
+        if (d.size() < 3) { sb.append("Belum cukup data drop.\n"); return; }
+        // gabungkan drop yang berdekatan (<0.3 s) jadi satu kejadian
+        List<double[]> ev = new ArrayList<>();
+        for (double[] r : d) if (ev.isEmpty() || r[0] - ev.get(ev.size() - 1)[0] >= 0.3) ev.add(r);
+        sb.append("Kejadian drop (digabung bila <0.3 detik): ").append(ev.size()).append("\n");
+        // jarak antar kejadian
+        List<Double> gaps = new ArrayList<>();
+        for (int i = 1; i < ev.size(); i++) gaps.add(ev.get(i)[0] - ev.get(i - 1)[0]);
+        if (gaps.size() >= 2) {
+            List<Double> sg = new ArrayList<>(gaps);
+            java.util.Collections.sort(sg);
+            double med = sg.get(sg.size() / 2);
+            int near = 0;
+            for (double g : gaps) if (Math.abs(g - med) <= Math.max(0.15, med * 0.15)) near++;
+            sb.append(String.format(Locale.ROOT, "Jarak antar kejadian: median %.2f dtk, p25 %.2f, p75 %.2f. %.0f%% jarak berada dalam +-15%% dari median %s\n",
+                med, sg.get(sg.size() / 4), sg.get(sg.size() * 3 / 4), near * 100.0 / gaps.size(),
+                near * 100.0 / gaps.size() >= 50 ? "=> POLA BERKALA (periodik)" : "=> tidak terlalu periodik"));
+            int[] hb = new int[22];
+            for (double g : gaps) hb[(int) Math.min(21, Math.floor(g * 2))]++;
+            sb.append("Histogram jarak (bucket 0.5 dtk): ");
+            for (int i = 0; i < hb.length; i++) if (hb[i] > 0) sb.append(String.format(Locale.ROOT, "%.1f-%.1fs:%d  ", i / 2.0, (i + 1) / 2.0, hb[i]));
+            sb.append("\n");
+        }
+        // jenis drop berdasarkan lamanya interval
+        int[] kinds = new int[4];
+        double cpuSum = 0; int cpuN = 0, gcN = 0, outside = 0;
+        for (double[] r : d) {
+            double iv = r[1];
+            kinds[iv < 40 ? 0 : iv < 60 ? 1 : iv < 100 ? 2 : 3]++;
+            if (r[3] >= 0) { cpuSum += r[3]; cpuN++; }
+            if (r[4] > 0) gcN++;
+            if (r[1] - r[2] > 0.5 * r[1]) outside++;
+        }
+        sb.append(String.format(Locale.ROOT, "Ukuran drop: 25-40ms=%d (1 vsync terlewat), 40-60ms=%d, 60-100ms=%d, >=100ms=%d\n", kinds[0], kinds[1], kinds[2], kinds[3]));
+        sb.append(String.format(Locale.ROOT, "Drop bertepatan dengan GC: %d dari %d (%.0f%%)\n", gcN, d.size(), gcN * 100.0 / d.size()));
+        if (cpuN > 0) {
+            double c = cpuSum / cpuN * 100;
+            sb.append(String.format(Locale.ROOT, "CPU thread render saat drop: %.0f%% %s\n", c,
+                c < 40 ? "(rendah = menunggu GPU/driver/present/vsync)" : "(tinggi = thread render sibuk menghitung)"));
+        }
+        sb.append(String.format(Locale.ROOT, "Drop yang jedanya di LUAR runTick (antar frame, mis. limiter/vsync): %d dari %d (%.0f%%)\n", outside, d.size(), outside * 100.0 / d.size()));
+        sb.append("20 kejadian pertama (t_s, interval, render, cpu%, gc_ms): ");
+        for (int i = 0; i < Math.min(20, ev.size()); i++) {
+            double[] r = ev.get(i);
+            sb.append(String.format(Locale.ROOT, "[%.1f %.0f/%.0f %s %d] ", r[0], r[1], r[2], r[3] < 0 ? "-" : String.format(Locale.ROOT, "%.0f", r[3] * 100), (long) r[4]));
+        }
+        sb.append("\n");
+    }
+
     private static void safeWriteSummary(boolean fin) {
         try {
+            if (framesOut != null) {
+                final BufferedWriter fo = framesOut;
+                if (io != null) io.submit(() -> { try { fo.flush(); } catch (Throwable ignored) { } });
+            }
             writeSummary(fin);
         } catch (Throwable t) {
             System.err.println("[LagLens] summary: " + t);
@@ -1033,6 +1132,7 @@ public final class Recorder {
                         r < 40 ? "(rendah = thread render banyak MENUNGGU: GPU/driver/IO/lock)" : "(tinggi = thread render sibuk MENGHITUNG: CPU)"));
                 }
             }
+            appendDropAnalysis(sb);
             sb.append("\n--- Korelasi gerakan (status pemain vs spike) ---\n");
             sb.append("status        frame%   spike%   rata2ms   lift(>1 = lebih sering lag)\n");
             for (int i = 0; i < FLAG_NAMES.length; i++) {
